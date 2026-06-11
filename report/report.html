@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>媒体探测报告</title>
+    <link rel="stylesheet" href="report.css">
+  </head>
+  <body>
+    <main class="page">
+      <header class="topbar">
+        <div>
+          <h1>媒体探测报告</h1>
+          <p id="generatedAt">正在读取本地报告...</p>
+        </div>
+        <button id="exportButton" type="button" disabled>导出 JSON 报告</button>
+      </header>
+
+      <section class="summary">
+        <div>
+          <span>页面标题</span>
+          <strong id="pageTitle">-</strong>
+        </div>
+        <div>
+          <span>页面 URL</span>
+          <strong id="pageUrl">-</strong>
+        </div>
+        <div>
+          <span>捕获请求</span>
+          <strong id="totalRequests">0</strong>
+        </div>
+        <div>
+          <span>疑似候选</span>
+          <strong id="candidateCount">0</strong>
+        </div>
+      </section>
+
+      <section class="conclusion" id="conclusionBox">
+        <h2>最终结论</h2>
+        <p id="conclusion">-</p>
+      </section>
+
+      <section class="playlistStats">
+        <div class="sectionHeader">
+          <h2>播放清单分析</h2>
+          <p>只展示摘要，不保存完整清单正文</p>
+        </div>
+        <div class="summary playlistGrid">
+          <div>
+            <span>清单请求</span>
+            <strong id="playlistCaptured">-</strong>
+          </div>
+          <div>
+            <span>Content-Type</span>
+            <strong id="playlistContentType">-</strong>
+          </div>
+          <div>
+            <span>响应大小</span>
+            <strong id="playlistSize">-</strong>
+          </div>
+          <div>
+            <span>尝试读取正文</span>
+            <strong id="playlistReadAttempted">-</strong>
+          </div>
+          <div>
+            <span>正文读取成功</span>
+            <strong id="playlistBodyRead">-</strong>
+          </div>
+          <div>
+            <span>正文长度</span>
+            <strong id="playlistBodyLength">-</strong>
+          </div>
+          <div>
+            <span>#EXTM3U</span>
+            <strong id="playlistExtM3u">-</strong>
+          </div>
+          <div>
+            <span>#EXT-X-ENDLIST</span>
+            <strong id="playlistEndList">-</strong>
+          </div>
+          <div>
+            <span>#EXT-X-KEY</span>
+            <strong id="playlistKey">-</strong>
+          </div>
+          <div>
+            <span>加密方法</span>
+            <strong id="playlistEncryption">-</strong>
+          </div>
+          <div>
+            <span>分片数量</span>
+            <strong id="playlistSegments">-</strong>
+          </div>
+          <div>
+            <span>估算总时长</span>
+            <strong id="playlistDuration">-</strong>
+          </div>
+          <div>
+            <span>base64Encoded</span>
+            <strong id="playlistBase64">-</strong>
+          </div>
+        </div>
+        <div class="pattern">
+          <span>正文读取错误</span>
+          <strong id="playlistReadError">-</strong>
+        </div>
+      </section>
+
+      <section class="tsStats">
+        <div class="sectionHeader">
+          <h2>TS 分片统计</h2>
+          <p>用于判断是否只捕获到连续分片</p>
+        </div>
+        <div class="summary compact">
+          <div>
+            <span>分片数量</span>
+            <strong id="tsCount">0</strong>
+          </div>
+          <div>
+            <span>编号范围</span>
+            <strong id="tsRange">-</strong>
+          </div>
+          <div>
+            <span>平均间隔</span>
+            <strong id="tsInterval">-</strong>
+          </div>
+          <div>
+            <span>会话参数</span>
+            <strong id="tsSessionParams">-</strong>
+          </div>
+        </div>
+        <div class="pattern">
+          <span>共同路径模式</span>
+          <strong id="tsPattern">-</strong>
+        </div>
+      </section>
+
+      <section class="resources">
+        <div class="sectionHeader">
+          <h2>候选资源</h2>
+          <p>按可信度排序</p>
+        </div>
+        <div id="candidateList" class="candidateList"></div>
+      </section>
+    </main>
+
+    <script src="report.js"></script>
+  </body>
+</html>

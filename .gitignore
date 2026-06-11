@@ -1,0 +1,27 @@
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+.venv312/
+
+# Local service runtime state
+local-service/.venv/
+local-service/.venv312/
+local-service/.wheels/
+local-service/*.log
+local-service/output/*
+!local-service/output/.gitkeep
+local-service/models/*
+!local-service/models/.gitkeep
+
+# Native Messaging install artifacts generated for one local Chrome extension ID
+native-host/__pycache__/
+native-host/xiaoe_media_probe_launcher.json
+
+# Bundled/downloaded local tools
+tools/ffmpeg/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.tmp

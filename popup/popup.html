@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>小鹅通媒体探测</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div>
+          <h1>媒体入口探测</h1>
+          <p id="stateText">等待开始</p>
+        </div>
+      </header>
+
+      <section class="panel">
+        <div class="field">
+          <span>当前页面</span>
+          <strong id="pageTitle">未读取</strong>
+        </div>
+        <div class="field">
+          <span>探测窗口</span>
+          <strong id="timer">00:00</strong>
+        </div>
+      </section>
+
+      <div class="actions">
+        <button id="startButton" class="primary" type="button">开始探测</button>
+        <button id="stopButton" type="button" disabled>停止探测</button>
+      </div>
+
+      <section class="panel transcriptPanel">
+        <div class="field">
+          <span>逐字稿任务</span>
+          <strong id="taskPhase">空闲</strong>
+        </div>
+        <div class="field">
+          <span>输出目录</span>
+          <strong id="outputDir">-</strong>
+        </div>
+        <div class="field">
+          <span>当前步骤</span>
+          <strong id="currentStep">-</strong>
+        </div>
+        <div class="field">
+          <span>任务进度</span>
+          <strong id="progressValue">-</strong>
+        </div>
+        <label class="field selectField" for="modelSelect">
+          <span>转写模型</span>
+          <select id="modelSelect">
+            <option value="base" selected>base（推荐验证）</option>
+            <option value="small">small（更准，较慢）</option>
+            <option value="medium">medium（更准，很慢）</option>
+            <option value="large-v3">large-v3（最高，极慢）</option>
+            <option value="tiny">tiny（最快，不推荐正式稿）</option>
+          </select>
+        </label>
+        <fieldset class="rangeChoices">
+          <legend>处理范围</legend>
+          <label class="check">
+            <input id="rangeLimited" name="processingRange" type="radio" value="test_2min" checked>
+            <span>仅处理前 2 分钟</span>
+          </label>
+          <label class="check">
+            <input id="rangeFull" name="processingRange" type="radio" value="full">
+            <span>处理完整视频</span>
+          </label>
+        </fieldset>
+      </section>
+
+      <div class="actions transcriptActions">
+        <button id="transcriptButton" class="primary" type="button">开始生成逐字稿</button>
+        <button id="stopTaskButton" type="button" disabled>停止当前任务</button>
+        <button id="openOutputButton" type="button" disabled>显示输出路径</button>
+      </div>
+
+      <p id="message" class="message" role="status"></p>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

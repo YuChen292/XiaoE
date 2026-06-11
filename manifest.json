@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "xiaoe-media-probe",
+  "version": "0.1.0",
+  "description": "本地探测课程页面是否暴露普通媒体入口的 Chrome MV3 原型。",
+  "permissions": [
+    "activeTab",
+    "debugger",
+    "nativeMessaging",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_title": "小鹅通媒体探测",
+    "default_popup": "popup/popup.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
