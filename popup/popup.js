@@ -5,6 +5,8 @@ const stopTaskButton = document.getElementById("stopTaskButton");
 const openOutputButton = document.getElementById("openOutputButton");
 const rangeLimited = document.getElementById("rangeLimited");
 const rangeFull = document.getElementById("rangeFull");
+const outputTranscript = document.getElementById("outputTranscript");
+const outputAudioOnly = document.getElementById("outputAudioOnly");
 const modelSelect = document.getElementById("modelSelect");
 const stateText = document.getElementById("stateText");
 const pageTitle = document.getElementById("pageTitle");
@@ -13,6 +15,8 @@ const taskPhase = document.getElementById("taskPhase");
 const outputDir = document.getElementById("outputDir");
 const currentStep = document.getElementById("currentStep");
 const progressValue = document.getElementById("progressValue");
+const captureSummary = document.getElementById("captureSummary");
+const captureLastStatus = document.getElementById("captureLastStatus");
 const message = document.getElementById("message");
 
 let startedAt = null;
@@ -22,6 +26,7 @@ let statusPollId = null;
 let lastOutputDir = "";
 
 document.addEventListener("DOMContentLoaded", () => {
+  updateOutputModeControls();
   refreshStatus();
   refreshTranscriptStatus();
   statusPollId = setInterval(refreshTranscriptStatus, 2500);
@@ -37,6 +42,12 @@ stopButton.addEventListener("click", stopProbe);
 transcriptButton.addEventListener("click", startTranscript);
 stopTaskButton.addEventListener("click", stopTranscript);
 openOutputButton.addEventListener("click", showOutputPath);
+if (outputTranscript) {
+  outputTranscript.addEventListener("change", updateOutputModeControls);
+}
+if (outputAudioOnly) {
+  outputAudioOnly.addEventListener("change", updateOutputModeControls);
+}
 
 async function startProbe() {
   setBusy(true);
@@ -78,9 +89,12 @@ async function stopProbe() {
 
 async function startTranscript() {
   const fullMode = Boolean(rangeFull && rangeFull.checked);
+  const audioOnly = Boolean(outputAudioOnly && outputAudioOnly.checked);
   if (fullMode) {
     const confirmed = window.confirm(
-      "完整视频转写可能耗时很久，并会持续占用本机磁盘和 CPU。确认要处理完整视频吗？"
+      audioOnly
+        ? "完整视频音频提取可能耗时较久，并会占用本机磁盘。确认要处理完整视频吗？"
+        : "完整视频转写可能耗时很久，并会持续占用本机磁盘和 CPU。确认要处理完整视频吗？"
     );
     if (!confirmed) {
       setMessage("已取消完整视频任务。");
@@ -97,6 +111,7 @@ async function startTranscript() {
       model: modelSelect.value || "base",
       language: "zh-CN",
       processingMode: fullMode ? "full" : "test_2min",
+      outputMode: audioOnly ? "audio_only" : "transcript",
       testDurationSeconds: fullMode ? null : 120
     }
   });
@@ -112,7 +127,10 @@ async function startTranscript() {
   pageTitle.textContent = response.pageTitle || "当前页面";
   setRunning(true);
   taskPhase.textContent = "等待捕获播放清单";
-  setMessage("请刷新当前课程页面，然后点击播放 5 至 10 秒。捕获到未声明加密的完整清单后会自动提交本地任务。");
+  setMessage(audioOnly
+    ? "请刷新当前课程页面，然后点击播放 5 至 10 秒。捕获到媒体入口后会自动提取音频。"
+    : "请刷新当前课程页面，然后点击播放 5 至 10 秒。捕获到未声明加密的完整清单后会自动提交本地任务。"
+  );
 }
 
 async function stopTranscript() {
@@ -162,6 +180,7 @@ function renderTranscriptStatus(status) {
   outputDir.textContent = lastOutputDir || "-";
   currentStep.textContent = status.currentStep || "-";
   progressValue.textContent = formatProgress(status);
+  renderCaptureDiagnostics(status.captureDiagnostics || {});
   openOutputButton.disabled = !lastOutputDir;
 
   const running = Boolean(status.running);
@@ -174,11 +193,29 @@ function renderTranscriptStatus(status) {
   if (status.error) {
     setMessage(status.error, true);
   } else if (status.status === "completed") {
-    setMessage("逐字稿已生成完成。");
+    setMessage(status.outputMode === "audio_only" ? "音频已提取完成。" : "逐字稿已生成完成。");
   } else if (running) {
     const modeText = status.processingMode === "full" ? "完整视频" : "前 2 分钟";
-    setMessage(`${status.phase || "任务进行中"}。范围：${modeText}，音频：${status.audioDone ? "完成" : "未完成"}，转写：${status.transcriptDone ? "完成" : "未完成"}`);
+    const outputText = status.outputMode === "audio_only" ? "只提取音频" : "音频 + 逐字稿";
+    const diagnostics = status.captureDiagnostics || {};
+    const captureText = diagnostics.lastStatus ? `；${diagnostics.lastStatus}` : "";
+    const transcriptText = status.outputMode === "audio_only" ? "跳过" : (status.transcriptDone ? "完成" : "未完成");
+    setMessage(`${status.phase || "任务进行中"}。输出：${outputText}，范围：${modeText}，音频：${status.audioDone ? "完成" : "未完成"}，转写：${transcriptText}${captureText}`);
   }
+}
+
+function renderCaptureDiagnostics(diagnostics) {
+  if (!captureSummary || !captureLastStatus) {
+    return;
+  }
+  const total = Number.isFinite(diagnostics.totalRequests) ? diagnostics.totalRequests : 0;
+  const playlists = Number.isFinite(diagnostics.playlistCandidateCount) ? diagnostics.playlistCandidateCount : 0;
+  const mp4s = Number.isFinite(diagnostics.mp4CandidateCount) ? diagnostics.mp4CandidateCount : 0;
+  const segments = Number.isFinite(diagnostics.tsSegmentCount) ? diagnostics.tsSegmentCount : 0;
+  captureSummary.textContent = total || playlists || mp4s || segments
+    ? `请求 ${total} / 清单 ${playlists} / MP4 ${mp4s} / 分片 ${segments}`
+    : "-";
+  captureLastStatus.textContent = diagnostics.lastStatus || diagnostics.lastBlockReason || "-";
 }
 
 function showOutputPath() {
@@ -213,13 +250,25 @@ function setBusy(busy) {
 function setTranscriptBusy(busy) {
   transcriptButton.disabled = busy;
   stopTaskButton.disabled = !busy;
-  modelSelect.disabled = busy;
+  modelSelect.disabled = busy || Boolean(outputAudioOnly && outputAudioOnly.checked);
+  if (outputTranscript) {
+    outputTranscript.disabled = busy;
+  }
+  if (outputAudioOnly) {
+    outputAudioOnly.disabled = busy;
+  }
   if (rangeLimited) {
     rangeLimited.disabled = busy;
   }
   if (rangeFull) {
     rangeFull.disabled = busy;
   }
+}
+
+function updateOutputModeControls() {
+  const audioOnly = Boolean(outputAudioOnly && outputAudioOnly.checked);
+  modelSelect.disabled = audioOnly || transcriptButton.disabled;
+  transcriptButton.textContent = audioOnly ? "开始提取音频" : "开始生成逐字稿";
 }
 
 function updateTimer() {

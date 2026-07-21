@@ -6,6 +6,16 @@ const LOCAL_SERVICE_HEALTH_URL = `${LOCAL_SERVICE_ORIGIN}/api/health`;
 const NATIVE_HOST_NAME = "xiaoe_media_probe_launcher";
 const SERVICE_START_WAIT_MS = 30000;
 const MANUAL_SERVICE_LAUNCHER_HINT = "D:\\Projects\\Codex\\xiaoe-media-probe\\start-transcript-service.bat";
+const DIRECT_MEDIA_FALLBACK_DELAY_MS = 2000;
+const SEGMENT_FALLBACK_DELAY_MS = 3000;
+const MIN_SEGMENT_FALLBACK_COUNT = 6;
+const SAFE_REQUEST_HEADER_NAMES = [
+  "accept",
+  "accept-language",
+  "origin",
+  "referer",
+  "user-agent"
+];
 const SENSITIVE_QUERY_NAMES = [
   "access_token",
   "auth",
@@ -126,6 +136,7 @@ const PROTECTED_PATTERNS = [
 
 const activeProbes = new Map();
 
+if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== "string") {
     return false;
@@ -217,6 +228,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   activeProbes.delete(source.tabId);
   session.detachedReason = reason;
 });
+}
 
 async function startProbe() {
   return startNetworkSession("probe", {});
@@ -268,6 +280,12 @@ async function startNetworkSession(mode, options) {
     bodyPromises: [],
     playlistRequestIds: new Set(),
     playlistBodyPromises: [],
+    directMediaRequestIds: new Set(),
+    pendingDirectMediaItem: null,
+    directMediaFallbackTimer: null,
+    segmentRequestIds: new Set(),
+    segmentFallbackTimer: null,
+    transcriptStatusPersistTimer: null,
     mode,
     options,
     transcript: {
@@ -283,7 +301,9 @@ async function startNetworkSession(mode, options) {
       processedSeconds: null,
       totalSeconds: null,
       audioDone: false,
-      transcriptDone: false
+      transcriptDone: false,
+      outputMode: options.outputMode || "transcript",
+      captureDiagnostics: makeEmptyCaptureDiagnostics()
     }
   };
 
@@ -382,6 +402,7 @@ async function ensureLocalService() {
       outputDir: "",
       audioDone: false,
       transcriptDone: false,
+      outputMode: "",
       processingMode: "",
       currentStep: "starting_service",
       progressPercent: null,
@@ -506,6 +527,7 @@ function handleRequestWillBeSent(session, params) {
     url: params.request.url,
     sanitizedUrl: sanitizeUrl(params.request.url),
     method: params.request.method || "",
+    safeRequestHeaders: buildSafeRequestHeaders(params.request.headers || {}),
     resourceType: params.type || existing.resourceType || "",
     startedAt,
     timestamp: params.timestamp || 0,
@@ -542,6 +564,8 @@ function handleRequestWillBeSent(session, params) {
     session.requestOrder.push(requestId);
   }
   session.requests.set(requestId, item);
+  updateCaptureDiagnostics(session, "正在监听页面请求。");
+  scheduleTranscriptStatusPersist(session);
 }
 
 function handleResponseReceived(session, params) {
@@ -559,7 +583,14 @@ function handleResponseReceived(session, params) {
 
   if (isPlaylistResource(item)) {
     registerPlaylistRequest(session, item);
+  } else if (isDirectMediaResource(item)) {
+    registerDirectMediaRequest(session, item);
+  } else if (isTsSegmentResource(item)) {
+    registerSegmentRequest(session, item);
   }
+
+  updateCaptureDiagnostics(session, describeCaptureProgress(session));
+  scheduleTranscriptStatusPersist(session);
 }
 
 function handleLoadingFinished(session, source, params) {
@@ -570,10 +601,16 @@ function handleLoadingFinished(session, source, params) {
   if (session.playlistRequestIds.has(params.requestId)) {
     const bodyPromise = readPlaylistBody(source, params.requestId, item, session);
     session.playlistBodyPromises.push(bodyPromise);
+  } else if (session.directMediaRequestIds.has(params.requestId)) {
+    scheduleDirectMediaFallback(session, item);
+  } else if (session.segmentRequestIds.has(params.requestId)) {
+    scheduleSegmentFallback(session);
   } else if (shouldInspectBody(item)) {
     const bodyPromise = inspectBody(source, params.requestId, item);
     session.bodyPromises.push(bodyPromise);
   }
+  updateCaptureDiagnostics(session, describeCaptureProgress(session));
+  scheduleTranscriptStatusPersist(session);
 }
 
 function handleLoadingFailed(session, params) {
@@ -581,6 +618,10 @@ function handleLoadingFailed(session, params) {
   item.failed = true;
   item.failureReason = params.errorText || "loadingFailed";
   item.finishedAt = new Date().toISOString();
+  if (session.playlistRequestIds.has(params.requestId) || session.directMediaRequestIds.has(params.requestId)) {
+    updateCaptureDiagnostics(session, `媒体候选请求失败：${item.failureReason}`);
+    scheduleTranscriptStatusPersist(session);
+  }
 }
 
 function ensureRequest(session, requestId) {
@@ -591,6 +632,7 @@ function ensureRequest(session, requestId) {
       url: "",
       sanitizedUrl: "",
       method: "",
+      safeRequestHeaders: {},
       resourceType: "",
       startedAt: new Date().toISOString(),
       timestamp: 0,
@@ -689,6 +731,8 @@ async function readPlaylistBody(source, requestId, item, session) {
   } catch (error) {
     item.bodyRead = false;
     item.bodyReadError = readableError(error);
+    updateCaptureDiagnostics(session, `播放清单正文读取失败：${item.bodyReadError}`);
+    scheduleTranscriptStatusPersist(session);
   } finally {
     item.bodyReadPending = false;
   }
@@ -730,12 +774,16 @@ async function waitForPlaylistBodies(session, target) {
       item.bodyReadPending = false;
       item.bodyRead = false;
       item.bodyReadError = "读取播放清单正文超时。";
+      updateCaptureDiagnostics(session, item.bodyReadError);
     } else if (!item.bodyReadAttempted && item.failed) {
       item.bodyReadError = item.failureReason || "播放清单请求失败，未尝试读取正文。";
+      updateCaptureDiagnostics(session, item.bodyReadError);
     } else if (item.bodyReadAttempted && !item.bodyRead && !item.bodyReadError) {
       item.bodyReadError = "读取播放清单正文失败，但未返回具体错误。";
+      updateCaptureDiagnostics(session, item.bodyReadError);
     }
   }
+  scheduleTranscriptStatusPersist(session);
 }
 
 async function maybeStartTranscriptTask(session, item) {
@@ -745,7 +793,9 @@ async function maybeStartTranscriptTask(session, item) {
 
   const analysis = item.playlistAnalysis;
   if (!analysis || !analysis.isValidHls) {
-    throw new Error("读取到播放清单正文，但未确认其为有效 HLS 清单。");
+    updateCaptureDiagnostics(session, "读取到播放清单正文，但还未确认是有效 HLS 清单，继续监听。");
+    await persistTranscriptStatus(session);
+    return false;
   }
 
   if (
@@ -759,23 +809,41 @@ async function maybeStartTranscriptTask(session, item) {
     session.transcript.status = "blocked_protected_media";
     session.transcript.phase = "失败";
     session.transcript.error = "检测到播放清单级加密声明，不支持处理受保护媒体。";
+    updateCaptureDiagnostics(session, session.transcript.error);
     await persistTranscriptStatus(session);
     clearPlaylistUrlFromMemory(item);
     await completeTranscriptCapture(session);
-    return;
+    return false;
   }
 
   if (!analysis.hasEndList) {
-    throw new Error("已捕获播放清单，但未检测到 #EXT-X-ENDLIST，暂不作为完整点播清单处理。");
+    const detail = analysis.hasStreamInf
+      ? "已捕获 master playlist，继续等待具体媒体清单。"
+      : "已捕获播放清单，但未检测到 #EXT-X-ENDLIST，继续等待完整点播清单。";
+    session.transcript.status = "capturing_playlist";
+    session.transcript.phase = "等待完整播放清单";
+    session.transcript.currentStep = "capture_playlist";
+    updateCaptureDiagnostics(session, detail);
+    await persistTranscriptStatus(session);
+    return false;
+  }
+
+  if (session.directMediaFallbackTimer) {
+    clearTimeout(session.directMediaFallbackTimer);
+    session.directMediaFallbackTimer = null;
   }
 
   session.transcript.status = "submitting_task";
   session.transcript.phase = "已捕获播放清单";
+  updateCaptureDiagnostics(session, "已捕获可处理的 HLS 点播清单，正在提交本地任务。");
   await persistTranscriptStatus(session);
 
   const payload = {
     course_title: session.pageTitle || "未命名课程",
     playlist_url: item.url,
+    media_url: item.url,
+    media_kind: "hls",
+    request_headers: item.safeRequestHeaders || {},
     playlist_summary: {
       has_end_list: analysis.hasEndList,
       has_ext_x_key: analysis.hasExtXKey,
@@ -789,7 +857,8 @@ async function maybeStartTranscriptTask(session, item) {
     },
     model: session.options.model || "base",
     language: session.options.language || "zh",
-    processing_mode: session.options.processingMode || "full"
+    processing_mode: session.options.processingMode || "full",
+    output_mode: session.options.outputMode || "transcript"
   };
 
   if (Number.isFinite(session.options.testDurationSeconds) && session.options.testDurationSeconds > 0) {
@@ -823,14 +892,30 @@ async function maybeStartTranscriptTask(session, item) {
   session.transcript.totalSeconds = task.total_seconds ?? null;
   session.transcript.audioDone = Boolean(task.audio_done);
   session.transcript.transcriptDone = Boolean(task.transcript_done);
+  session.transcript.outputMode = task.output_mode || session.options.outputMode || "transcript";
   session.transcript.error = "";
+  updateCaptureDiagnostics(session, "本地任务已创建。");
   await persistTranscriptStatus(session);
   await completeTranscriptCapture(session);
+  return true;
 }
 
 async function completeTranscriptCapture(session) {
   if (!activeProbes.has(session.tabId)) {
     return;
+  }
+
+  if (session.directMediaFallbackTimer) {
+    clearTimeout(session.directMediaFallbackTimer);
+    session.directMediaFallbackTimer = null;
+  }
+  if (session.segmentFallbackTimer) {
+    clearTimeout(session.segmentFallbackTimer);
+    session.segmentFallbackTimer = null;
+  }
+  if (session.transcriptStatusPersistTimer) {
+    clearTimeout(session.transcriptStatusPersistTimer);
+    session.transcriptStatusPersistTimer = null;
   }
 
   const target = { tabId: session.tabId };
@@ -853,7 +938,72 @@ function clearPlaylistUrlFromMemory(item) {
   }
 }
 
+function makeEmptyCaptureDiagnostics() {
+  return {
+    totalRequests: 0,
+    playlistCandidateCount: 0,
+    mp4CandidateCount: 0,
+    tsSegmentCount: 0,
+    lastStatus: "等待媒体请求。",
+    lastBlockReason: "",
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function updateCaptureDiagnostics(session, detail) {
+  if (!session || session.mode !== "transcript") {
+    return;
+  }
+  const diagnostics = buildCaptureDiagnostics(session);
+  if (detail) {
+    diagnostics.lastStatus = detail;
+    if (/失败|加密|不支持|超时|未检测到|未确认|请求失败/.test(detail)) {
+      diagnostics.lastBlockReason = detail;
+    }
+  }
+  session.transcript.captureDiagnostics = diagnostics;
+}
+
+function buildCaptureDiagnostics(session) {
+  const requests = Array.from(session.requests.values());
+  const previous = session.transcript.captureDiagnostics || makeEmptyCaptureDiagnostics();
+  return {
+    totalRequests: requests.length,
+    playlistCandidateCount: requests.filter((item) => isPlaylistResource(item)).length,
+    mp4CandidateCount: requests.filter((item) => isDirectMediaResource(item)).length,
+    tsSegmentCount: requests.filter((item) => isTsSegmentResource(item)).length,
+    lastStatus: previous.lastStatus || "等待媒体请求。",
+    lastBlockReason: previous.lastBlockReason || "",
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function describeCaptureProgress(session) {
+  const diagnostics = buildCaptureDiagnostics(session);
+  if (diagnostics.playlistCandidateCount > 0) {
+    return `已捕获 ${diagnostics.playlistCandidateCount} 个播放清单候选，正在确认是否可处理。`;
+  }
+  if (diagnostics.mp4CandidateCount > 0) {
+    return `已捕获 ${diagnostics.mp4CandidateCount} 个 MP4 候选，等待 HLS 清单优先确认。`;
+  }
+  if (diagnostics.tsSegmentCount > 0) {
+    return `已捕获 ${diagnostics.tsSegmentCount} 个媒体分片，但还没有可读取的播放清单。`;
+  }
+  return `已监听 ${diagnostics.totalRequests} 个请求，等待媒体入口。`;
+}
+
+function scheduleTranscriptStatusPersist(session) {
+  if (!session || session.mode !== "transcript" || session.transcriptStatusPersistTimer) {
+    return;
+  }
+  session.transcriptStatusPersistTimer = setTimeout(() => {
+    session.transcriptStatusPersistTimer = null;
+    persistTranscriptStatus(session).catch(() => {});
+  }, 300);
+}
+
 async function persistTranscriptStatus(session) {
+  updateCaptureDiagnostics(session);
   await chromePromise(chrome.storage.local.set, chrome.storage.local, {
     transcriptStatus: makeTranscriptStatus(session)
   });
@@ -873,11 +1023,13 @@ function makeTranscriptStatus(session) {
     outputDir: session.transcript.outputDir || "",
     audioDone: Boolean(session.transcript.audioDone),
     transcriptDone: Boolean(session.transcript.transcriptDone),
+    outputMode: session.transcript.outputMode || session.options.outputMode || "transcript",
     processingMode: session.transcript.processingMode || "",
     currentStep: session.transcript.currentStep || "",
     progressPercent: session.transcript.progressPercent,
     processedSeconds: session.transcript.processedSeconds,
-    totalSeconds: session.transcript.totalSeconds
+    totalSeconds: session.transcript.totalSeconds,
+    captureDiagnostics: session.transcript.captureDiagnostics || makeEmptyCaptureDiagnostics()
   };
 }
 
@@ -906,6 +1058,7 @@ function normalizeRemoteTranscriptStatus(task) {
     outputDir: task.output_dir || "",
     audioDone: Boolean(task.audio_done),
     transcriptDone: Boolean(task.transcript_done),
+    outputMode: task.output_mode || "transcript",
     processingMode: task.processing_mode || "",
     currentStep: task.current_step || "",
     progressPercent: task.progress_percent ?? null,
@@ -1218,6 +1371,240 @@ function registerPlaylistRequest(session, item) {
   session.playlistRequestIds.add(item.requestId);
 }
 
+function registerDirectMediaRequest(session, item) {
+  item.sanitizedUrl = sanitizeMediaUrl(item.url || "");
+  session.directMediaRequestIds.add(item.requestId);
+}
+
+function registerSegmentRequest(session, item) {
+  item.sanitizedUrl = sanitizeMediaUrl(item.url || "");
+  session.segmentRequestIds.add(item.requestId);
+}
+
+function scheduleDirectMediaFallback(session, item) {
+  if (!session || session.mode !== "transcript" || session.transcript.playlistSent) {
+    return;
+  }
+  session.pendingDirectMediaItem = item;
+  updateCaptureDiagnostics(session, "已捕获 MP4 候选，短暂等待 HLS 清单优先出现。");
+  scheduleTranscriptStatusPersist(session);
+  if (session.directMediaFallbackTimer) {
+    return;
+  }
+  session.directMediaFallbackTimer = setTimeout(() => {
+    session.directMediaFallbackTimer = null;
+    maybeStartDirectMediaTask(session).catch((taskError) => {
+      session.transcript.status = "failed";
+      session.transcript.phase = "失败";
+      session.transcript.error = readableError(taskError);
+      updateCaptureDiagnostics(session, session.transcript.error);
+      persistTranscriptStatus(session).catch(() => {});
+      completeTranscriptCapture(session).catch(() => {});
+    });
+  }, DIRECT_MEDIA_FALLBACK_DELAY_MS);
+}
+
+function scheduleSegmentFallback(session) {
+  if (!session || session.mode !== "transcript" || session.transcript.playlistSent) {
+    return;
+  }
+  if (!isSegmentFallbackAllowed(session.options)) {
+    updateCaptureDiagnostics(session, "完整模式不能用已播放分片代替完整视频，继续等待完整播放清单或 MP4 媒体入口。");
+    scheduleTranscriptStatusPersist(session);
+    return;
+  }
+  const segments = getUsableSegmentItems(session);
+  if (segments.length < MIN_SEGMENT_FALLBACK_COUNT) {
+    updateCaptureDiagnostics(session, `已捕获 ${segments.length} 个媒体分片，继续等待更多分片或播放清单。`);
+    scheduleTranscriptStatusPersist(session);
+    return;
+  }
+  updateCaptureDiagnostics(session, `已捕获 ${segments.length} 个媒体分片，未发现清单时将尝试分片兜底。`);
+  scheduleTranscriptStatusPersist(session);
+  if (session.segmentFallbackTimer) {
+    clearTimeout(session.segmentFallbackTimer);
+  }
+  session.segmentFallbackTimer = setTimeout(() => {
+    session.segmentFallbackTimer = null;
+    maybeStartSegmentTask(session).catch((taskError) => {
+      session.transcript.status = "failed";
+      session.transcript.phase = "失败";
+      session.transcript.error = readableError(taskError);
+      updateCaptureDiagnostics(session, session.transcript.error);
+      persistTranscriptStatus(session).catch(() => {});
+      completeTranscriptCapture(session).catch(() => {});
+    });
+  }, SEGMENT_FALLBACK_DELAY_MS);
+}
+
+function getUsableSegmentItems(session) {
+  return Array.from(session.segmentRequestIds)
+    .map((requestId) => session.requests.get(requestId))
+    .filter((item) => item && item.url && !item.failed && item.finishedAt)
+    .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+}
+
+async function maybeStartSegmentTask(session) {
+  if (session.transcript.playlistSent) {
+    return false;
+  }
+  if (!isSegmentFallbackAllowed(session.options)) {
+    return false;
+  }
+  const segments = getUsableSegmentItems(session).slice(0, 60);
+  if (segments.length < MIN_SEGMENT_FALLBACK_COUNT) {
+    return false;
+  }
+
+  if (session.directMediaFallbackTimer) {
+    clearTimeout(session.directMediaFallbackTimer);
+    session.directMediaFallbackTimer = null;
+  }
+
+  const first = segments[0];
+  session.transcript.status = "submitting_task";
+  session.transcript.phase = "已捕获媒体分片";
+  updateCaptureDiagnostics(session, `使用 ${segments.length} 个已捕获媒体分片提交本地任务。`);
+  await persistTranscriptStatus(session);
+
+  const payload = {
+    course_title: session.pageTitle || "未命名课程",
+    playlist_url: first.url,
+    media_url: first.url,
+    media_kind: "segments",
+    segment_urls: segments.map((item) => item.url),
+    request_headers: first.safeRequestHeaders || {},
+    playlist_summary: {
+      has_end_list: true,
+      has_ext_x_key: false,
+      encryption_methods: [],
+      has_key_uri: false,
+      has_key_format: false,
+      has_method_aes128: false,
+      has_method_sample_aes: false,
+      segment_count: segments.length,
+      total_duration_seconds: null
+    },
+    model: session.options.model || "base",
+    language: session.options.language || "zh",
+    processing_mode: session.options.processingMode || "test_2min",
+    output_mode: session.options.outputMode || "transcript"
+  };
+
+  if (Number.isFinite(session.options.testDurationSeconds) && session.options.testDurationSeconds > 0) {
+    payload.test_duration_seconds = session.options.testDurationSeconds;
+  }
+
+  const response = await fetch(`${LOCAL_SERVICE_ORIGIN}/api/tasks`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  }).catch((error) => {
+    throw new Error(`本地服务未启动或无法连接：${readableError(error)}`);
+  });
+
+  for (const item of segments) {
+    clearPlaylistUrlFromMemory(item);
+  }
+
+  if (!response.ok) {
+    throw new Error(`本地服务创建任务失败：${await readServiceError(response)}`);
+  }
+
+  const task = await response.json();
+  session.transcript.playlistSent = true;
+  session.transcript.taskId = task.task_id || "";
+  session.transcript.status = task.status || "queued";
+  session.transcript.phase = task.stage || "正在提取音频";
+  session.transcript.outputDir = task.output_dir || "";
+  session.transcript.processingMode = task.processing_mode || session.options.processingMode || "";
+  session.transcript.currentStep = task.current_step || "";
+  session.transcript.progressPercent = task.progress_percent ?? null;
+  session.transcript.processedSeconds = task.processed_seconds ?? null;
+  session.transcript.totalSeconds = task.total_seconds ?? null;
+  session.transcript.audioDone = Boolean(task.audio_done);
+  session.transcript.transcriptDone = Boolean(task.transcript_done);
+  session.transcript.outputMode = task.output_mode || session.options.outputMode || "transcript";
+  session.transcript.error = "";
+  updateCaptureDiagnostics(session, "媒体分片兜底任务已创建。");
+  await persistTranscriptStatus(session);
+  await completeTranscriptCapture(session);
+  return true;
+}
+
+async function maybeStartDirectMediaTask(session) {
+  if (session.transcript.playlistSent || !session.pendingDirectMediaItem) {
+    return false;
+  }
+
+  const item = session.pendingDirectMediaItem;
+  session.transcript.status = "submitting_task";
+  session.transcript.phase = "已捕获 MP4 媒体入口";
+  updateCaptureDiagnostics(session, "未等到可处理 HLS 清单，改用 MP4 媒体入口提交本地任务。");
+  await persistTranscriptStatus(session);
+
+  const payload = {
+    course_title: session.pageTitle || "未命名课程",
+    playlist_url: item.url,
+    media_url: item.url,
+    media_kind: "mp4",
+    request_headers: item.safeRequestHeaders || {},
+    playlist_summary: {
+      has_end_list: true,
+      has_ext_x_key: false,
+      encryption_methods: [],
+      has_key_uri: false,
+      has_key_format: false,
+      has_method_aes128: false,
+      has_method_sample_aes: false,
+      segment_count: 0,
+      total_duration_seconds: null
+    },
+    model: session.options.model || "base",
+    language: session.options.language || "zh",
+    processing_mode: session.options.processingMode || "full",
+    output_mode: session.options.outputMode || "transcript"
+  };
+
+  if (Number.isFinite(session.options.testDurationSeconds) && session.options.testDurationSeconds > 0) {
+    payload.test_duration_seconds = session.options.testDurationSeconds;
+  }
+
+  const response = await fetch(`${LOCAL_SERVICE_ORIGIN}/api/tasks`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  }).catch((error) => {
+    throw new Error(`本地服务未启动或无法连接：${readableError(error)}`);
+  });
+
+  clearPlaylistUrlFromMemory(item);
+
+  if (!response.ok) {
+    throw new Error(`本地服务创建任务失败：${await readServiceError(response)}`);
+  }
+
+  const task = await response.json();
+  session.transcript.playlistSent = true;
+  session.transcript.taskId = task.task_id || "";
+  session.transcript.status = task.status || "queued";
+  session.transcript.phase = task.stage || "正在提取音频";
+  session.transcript.outputDir = task.output_dir || "";
+  session.transcript.processingMode = task.processing_mode || session.options.processingMode || "";
+  session.transcript.currentStep = task.current_step || "";
+  session.transcript.progressPercent = task.progress_percent ?? null;
+  session.transcript.processedSeconds = task.processed_seconds ?? null;
+  session.transcript.totalSeconds = task.total_seconds ?? null;
+  session.transcript.audioDone = Boolean(task.audio_done);
+  session.transcript.transcriptDone = Boolean(task.transcript_done);
+  session.transcript.outputMode = task.output_mode || session.options.outputMode || "transcript";
+  session.transcript.error = "";
+  updateCaptureDiagnostics(session, "MP4 媒体入口任务已创建。");
+  await persistTranscriptStatus(session);
+  await completeTranscriptCapture(session);
+  return true;
+}
+
 function isPlaylistResource(item) {
   const contentType = (item.contentType || "").toLowerCase();
   const path = getUrlPath(item.url || "").toLowerCase();
@@ -1228,10 +1615,25 @@ function isPlaylistResource(item) {
   );
 }
 
+function isDirectMediaResource(item) {
+  const contentType = (item.contentType || "").toLowerCase();
+  const path = getUrlPath(item.url || "").toLowerCase();
+  return contentType.includes("video/mp4") || contentType.includes("audio/mp4") || /\.mp4(?:[?#]|$)/i.test(path);
+}
+
 function isTsSegmentResource(item) {
   const contentType = (item.contentType || "").toLowerCase();
   const path = getUrlPath(item.url || "").toLowerCase();
   return contentType.includes("video/mp2t") || path.includes(".ts");
+}
+
+function isSegmentFallbackAllowed(options) {
+  return Boolean(
+    options &&
+    options.processingMode !== "full" &&
+    Number.isFinite(options.testDurationSeconds) &&
+    options.testDurationSeconds > 0
+  );
 }
 
 function isBusinessJsonResource(item) {
@@ -1299,6 +1701,7 @@ function analyzeHlsPlaylist(body, item) {
     responseSize: item.encodedDataLength || item.contentLength || null,
     isValidHls: body.includes("#EXTM3U"),
     hasExtM3u: body.includes("#EXTM3U"),
+    hasStreamInf: body.includes("#EXT-X-STREAM-INF"),
     hasVersion: body.includes("#EXT-X-VERSION"),
     hasTargetDuration: body.includes("#EXT-X-TARGETDURATION"),
     hasEndList: body.includes("#EXT-X-ENDLIST"),
@@ -1561,6 +1964,22 @@ function pickHeader(headers, name) {
   return "";
 }
 
+function buildSafeRequestHeaders(headers) {
+  const result = {};
+  for (const [key, value] of Object.entries(headers || {})) {
+    const lower = key.toLowerCase();
+    if (!SAFE_REQUEST_HEADER_NAMES.includes(lower) || value === undefined || value === null) {
+      continue;
+    }
+    const text = (Array.isArray(value) ? value.join(", ") : String(value)).trim();
+    if (!text || /[\r\n]/.test(text)) {
+      continue;
+    }
+    result[lower] = text.slice(0, 1000);
+  }
+  return result;
+}
+
 function normalizeContentType(contentType) {
   return String(contentType || "").split(";")[0].trim().toLowerCase();
 }
@@ -1650,4 +2069,15 @@ function readableError(error) {
     return "未知错误";
   }
   return error.message || String(error);
+}
+
+if (typeof module !== "undefined") {
+  module.exports = {
+    analyzeHlsPlaylist,
+    buildSafeRequestHeaders,
+    isDirectMediaResource,
+    isPlaylistResource,
+    isSegmentFallbackAllowed,
+    isTsSegmentResource
+  };
 }

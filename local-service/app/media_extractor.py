@@ -17,6 +17,9 @@ class MediaExtractionError(RuntimeError):
     pass
 
 
+FFMPEG_PROTOCOL_WHITELIST = "file,http,https,tcp,tls,crypto,httpproxy"
+
+
 @dataclass
 class FFmpegResult:
     returncode: int
@@ -34,6 +37,7 @@ def extract_audio(
     output_audio_path: Path,
     test_duration_seconds: int | None = None,
     total_duration_seconds: float | None = None,
+    request_headers: dict[str, str] | None = None,
     progress_callback: Callable[[float, float | None], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> None:
@@ -48,9 +52,10 @@ def extract_audio(
         "-progress",
         "pipe:1",
         "-y",
-        "-i",
-        playlist_url,
     ]
+    copy_args.extend(_hls_input_options(playlist_url))
+    _append_request_headers(copy_args, request_headers)
+    copy_args.extend(["-i", playlist_url])
     if test_duration_seconds:
         copy_args.extend(["-t", str(test_duration_seconds)])
     copy_args.extend(["-vn", "-c:a", "copy", str(output_audio_path)])
@@ -66,9 +71,10 @@ def extract_audio(
             "-progress",
             "pipe:1",
             "-y",
-            "-i",
-            playlist_url,
         ]
+        transcode_args.extend(_hls_input_options(playlist_url))
+        _append_request_headers(transcode_args, request_headers)
+        transcode_args.extend(["-i", playlist_url])
         if test_duration_seconds:
             transcode_args.extend(["-t", str(test_duration_seconds)])
         transcode_args.extend(["-vn", "-c:a", "aac", "-b:a", "128k", str(output_audio_path)])
@@ -196,6 +202,39 @@ def _target_duration(test_duration_seconds: int | None, total_duration_seconds: 
     if total_duration_seconds and total_duration_seconds > 0:
         return float(total_duration_seconds)
     return None
+
+
+def _append_request_headers(args: list[str], request_headers: dict[str, str] | None) -> None:
+    header_text = _format_request_headers(request_headers)
+    if header_text:
+        args.extend(["-headers", header_text])
+
+
+def _hls_input_options(media_input: str) -> list[str]:
+    if ".m3u8" not in str(media_input).lower():
+        return []
+    return [
+        "-protocol_whitelist",
+        FFMPEG_PROTOCOL_WHITELIST,
+        "-allowed_extensions",
+        "ALL",
+    ]
+
+
+def _format_request_headers(request_headers: dict[str, str] | None) -> str:
+    if not request_headers:
+        return ""
+    lines = []
+    for name in ("accept", "accept-language", "origin", "referer", "user-agent"):
+        value = request_headers.get(name)
+        if not value:
+            continue
+        text = str(value).strip()
+        if not text or "\r" in text or "\n" in text:
+            continue
+        canonical = "-".join(part.capitalize() for part in name.split("-"))
+        lines.append(f"{canonical}: {text[:1000]}")
+    return "\r\n".join(lines) + ("\r\n" if lines else "")
 
 
 def _read_stream(stream, output: queue.Queue[str]) -> None:

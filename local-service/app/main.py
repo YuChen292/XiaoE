@@ -3,6 +3,7 @@ from __future__ import annotations
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,6 +17,13 @@ from .transcriber import SUPPORTED_MODELS, TranscriptionError, is_model_ready, p
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 OUTPUT_ROOT = BASE_DIR / "output"
+SAFE_REQUEST_HEADER_NAMES = {
+    "accept",
+    "accept-language",
+    "origin",
+    "referer",
+    "user-agent",
+}
 
 app = FastAPI(title="xiaoe-media-probe local service", version="0.1.0")
 app.add_middleware(
@@ -50,12 +58,17 @@ class PlaylistSummary(BaseModel):
 class CreateTaskRequest(BaseModel):
     course_title: str = Field(min_length=1, max_length=200)
     playlist_url: str = Field(min_length=1)
+    media_url: str | None = Field(default=None, min_length=1)
+    media_kind: Literal["hls", "mp4", "segments"] = "hls"
+    segment_urls: list[str] = Field(default_factory=list)
+    request_headers: dict[str, str] = Field(default_factory=dict)
     playlist_summary: PlaylistSummary
     model: Literal["tiny", "base", "small", "medium", "large-v3"] = "base"
     language: str = "zh-CN"
-    device: str = "auto"
-    compute_type: str = "auto"
+    device: str = "cpu"
+    compute_type: str = "int8"
     processing_mode: Literal["test_2min", "full"] | None = None
+    output_mode: Literal["transcript", "audio_only"] = "transcript"
     test_duration_seconds: int | None = Field(default=None, ge=1, le=3600)
 
 
@@ -100,10 +113,22 @@ def prepare_model_endpoint(model_name: str) -> dict[str, Any]:
 def create_task(request: CreateTaskRequest) -> dict[str, Any]:
     if _has_protected_media_signal(request.playlist_summary):
         raise HTTPException(status_code=400, detail="播放清单声明了加密，不支持处理受保护媒体。")
-    if not request.playlist_summary.has_end_list:
+    if request.media_kind == "hls" and not request.playlist_summary.has_end_list:
         raise HTTPException(status_code=400, detail="播放清单未确认完整，拒绝处理。")
+    segment_urls = _filter_segment_urls(request.segment_urls)
+    if request.media_kind == "segments" and len(segment_urls) < 2:
+        raise HTTPException(status_code=400, detail="媒体分片数量不足，无法兜底处理。")
+    if request.media_kind == "segments" and (
+        request.processing_mode == "full" or request.test_duration_seconds is None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="完整模式不能使用已播放媒体分片，必须捕获完整播放清单或 MP4 媒体入口。",
+        )
 
-    model_ready, model_message = is_model_ready(request.model)
+    model_ready, model_message = (
+        (True, "") if request.output_mode == "audio_only" else is_model_ready(request.model)
+    )
     if not model_ready:
         raise HTTPException(
             status_code=409,
@@ -112,13 +137,17 @@ def create_task(request: CreateTaskRequest) -> dict[str, Any]:
 
     task = task_manager.create_task(
         course_title=request.course_title,
-        playlist_url=request.playlist_url,
+        playlist_url=request.media_url or request.playlist_url,
         playlist_summary=request.playlist_summary.model_dump(),
         model=request.model,
         language=request.language,
         device=request.device,
         compute_type=request.compute_type,
         test_duration_seconds=request.test_duration_seconds,
+        media_kind=request.media_kind,
+        request_headers=_filter_request_headers(request.request_headers),
+        segment_urls=segment_urls,
+        output_mode=request.output_mode,
     )
     return task.public_dict()
 
@@ -158,6 +187,36 @@ def _has_protected_media_signal(summary: PlaylistSummary) -> bool:
         or summary.has_method_sample_aes
         or methods
     )
+
+
+def _filter_request_headers(headers: dict[str, str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for key, value in (headers or {}).items():
+        name = key.strip().lower()
+        if name not in SAFE_REQUEST_HEADER_NAMES:
+            continue
+        text = str(value).strip()
+        if not text or "\r" in text or "\n" in text:
+            continue
+        result[name] = text[:1000]
+    return result
+
+
+def _filter_segment_urls(urls: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in urls[:120]:
+        text = str(value).strip()
+        if not text or "\r" in text or "\n" in text:
+            continue
+        parsed = urlparse(text)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            continue
+        if text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+    return result
 
 
 def _package_version(name: str) -> str:

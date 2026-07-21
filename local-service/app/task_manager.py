@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .exporters import write_run_info, write_transcript_files
+from .glossary import update_hotwords_from_segments
 from .media_extractor import MediaExtractionError, extract_audio, get_media_duration
 from .security import ensure_child_path, safe_course_dir_name, sanitize_error
 from .transcriber import TranscriptionError, transcribe_audio
@@ -24,10 +25,14 @@ class TranscriptTask:
     course_title: str
     playlist_url: str
     playlist_summary: dict[str, Any]
+    media_kind: str
+    request_headers: dict[str, str]
+    segment_urls: list[str]
     model: str
     language: str
     device: str
     compute_type: str
+    output_mode: str
     output_dir: Path
     test_duration_seconds: int | None = None
     processing_mode: str = "test_2min"
@@ -60,6 +65,7 @@ class TranscriptTask:
             "output_dir": str(self.output_dir),
             "files": self.files,
             "processing_mode": self.processing_mode,
+            "output_mode": self.output_mode,
             "progress_percent": self.progress_percent,
             "current_step": self.current_step,
             "processed_seconds": self.processed_seconds,
@@ -68,6 +74,8 @@ class TranscriptTask:
 
     def clear_playlist_url(self) -> None:
         self.playlist_url = ""
+        self.request_headers = {}
+        self.segment_urls = []
 
 
 class TaskManager:
@@ -87,8 +95,12 @@ class TaskManager:
         device: str,
         compute_type: str,
         test_duration_seconds: int | None,
+        media_kind: str = "hls",
+        request_headers: dict[str, str] | None = None,
+        segment_urls: list[str] | None = None,
+        output_mode: str = "transcript",
     ) -> TranscriptTask:
-        self._validate_playlist_summary(playlist_summary)
+        self._validate_playlist_summary(playlist_summary, media_kind)
         task_id = uuid.uuid4().hex
         output_dir = self._make_output_dir(course_title)
         task = TranscriptTask(
@@ -96,10 +108,14 @@ class TaskManager:
             course_title=course_title,
             playlist_url=playlist_url,
             playlist_summary=playlist_summary,
+            media_kind=media_kind,
+            request_headers=dict(request_headers or {}),
+            segment_urls=list(segment_urls or []),
             model=model,
             language=language,
             device=device,
             compute_type=compute_type,
+            output_mode=output_mode,
             output_dir=output_dir,
             test_duration_seconds=test_duration_seconds,
             processing_mode="test_2min" if test_duration_seconds else "full",
@@ -140,11 +156,13 @@ class TaskManager:
             planned_duration = self._planned_duration(task)
             self._set_progress(task, "audio_extraction", "正在提取音频", 0.0, planned_duration)
             audio_path = ensure_child_path(task.output_dir, task.output_dir / "source_audio.m4a")
+            media_input_path = self._prepare_media_input(task)
             extract_audio(
-                task.playlist_url,
+                media_input_path,
                 audio_path,
                 task.test_duration_seconds,
                 total_duration_seconds=task.playlist_summary.get("total_duration_seconds"),
+                request_headers=self._media_request_headers(task),
                 progress_callback=lambda processed, total: self._set_progress(
                     task,
                     "audio_extraction",
@@ -161,6 +179,28 @@ class TaskManager:
 
             if task.cancel_requested:
                 raise TaskError("任务已停止。")
+
+            if task.output_mode == "audio_only":
+                run_info = {
+                    "course_title": task.course_title,
+                    "course_total_duration_seconds": task.playlist_summary.get("total_duration_seconds"),
+                    "test_mode": task.test_duration_seconds is not None,
+                    "processing_mode": task.processing_mode,
+                    "output_mode": task.output_mode,
+                    "progress_supported": True,
+                    "processed_test_duration_seconds": task.test_duration_seconds,
+                    "actual_audio_duration_seconds": actual_audio_duration,
+                    "playlist_has_end_list": task.playlist_summary.get("has_end_list"),
+                    "playlist_has_ext_x_key": task.playlist_summary.get("has_ext_x_key"),
+                    "media_kind": task.media_kind,
+                    "segment_count": task.playlist_summary.get("segment_count"),
+                    "created_at": task.created_at,
+                    "completed_at": utc_now_iso(),
+                }
+                task.files["run_info"] = write_run_info(task.output_dir, run_info)
+                self._set_progress(task, "completed", "音频已提取", task.total_seconds or 1.0, task.total_seconds or 1.0)
+                self._set_status(task, "completed", "音频已提取", current_step="completed")
+                return
 
             self._set_status(task, "running", "正在生成逐字稿")
             transcription = transcribe_audio(
@@ -186,6 +226,7 @@ class TaskManager:
                 cancel_check=task.cancel_event.is_set,
             )
             task.files.update(write_transcript_files(task.output_dir, transcription.segments))
+            added_hotwords = update_hotwords_from_segments(transcription.segments, task.language)
             task.transcript_done = True
 
             run_info = {
@@ -193,6 +234,7 @@ class TaskManager:
                 "course_total_duration_seconds": task.playlist_summary.get("total_duration_seconds"),
                 "test_mode": task.test_duration_seconds is not None,
                 "processing_mode": task.processing_mode,
+                "output_mode": task.output_mode,
                 "progress_supported": True,
                 "processed_test_duration_seconds": task.test_duration_seconds,
                 "actual_audio_duration_seconds": actual_audio_duration,
@@ -201,8 +243,10 @@ class TaskManager:
                 "runtime_device": transcription.runtime_device,
                 "runtime_compute_type": transcription.runtime_compute_type,
                 "gpu_fallback_reason": transcription.gpu_fallback_reason,
+                "glossary_auto_added_count": len(added_hotwords),
                 "playlist_has_end_list": task.playlist_summary.get("has_end_list"),
                 "playlist_has_ext_x_key": task.playlist_summary.get("has_ext_x_key"),
+                "media_kind": task.media_kind,
                 "segment_count": task.playlist_summary.get("segment_count"),
                 "created_at": task.created_at,
                 "completed_at": utc_now_iso(),
@@ -222,6 +266,7 @@ class TaskManager:
             task.clear_playlist_url()
             self._set_status(task, "failed", "失败", sanitize_error(f"任务执行失败：{exc}"))
         finally:
+            self._cleanup_media_input(task)
             task.clear_playlist_url()
 
     def _make_output_dir(self, course_title: str) -> Path:
@@ -280,8 +325,37 @@ class TaskManager:
             return None
 
     @staticmethod
-    def _validate_playlist_summary(summary: dict[str, Any]) -> None:
-        if not summary.get("has_end_list"):
+    def _prepare_media_input(task: TranscriptTask) -> str:
+        if task.media_kind != "segments":
+            return task.playlist_url
+        playlist_path = ensure_child_path(task.output_dir, task.output_dir / "source_segments.m3u8")
+        lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10"]
+        for url in task.segment_urls:
+            lines.append("#EXTINF:10.0,")
+            lines.append(url)
+        lines.append("#EXT-X-ENDLIST")
+        playlist_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return str(playlist_path)
+
+    @staticmethod
+    def _cleanup_media_input(task: TranscriptTask) -> None:
+        if task.media_kind != "segments":
+            return
+        playlist_path = task.output_dir / "source_segments.m3u8"
+        try:
+            playlist_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _media_request_headers(task: TranscriptTask) -> dict[str, str]:
+        if task.media_kind == "segments":
+            return {}
+        return task.request_headers
+
+    @staticmethod
+    def _validate_playlist_summary(summary: dict[str, Any], media_kind: str = "hls") -> None:
+        if media_kind == "hls" and not summary.get("has_end_list"):
             raise TaskError("播放清单未确认包含 #EXT-X-ENDLIST，拒绝处理。")
         if summary.get("has_ext_x_key"):
             raise TaskError("播放清单声明了加密，不支持处理受保护媒体。")

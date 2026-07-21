@@ -48,6 +48,14 @@
           <span>任务进度</span>
           <strong id="progressValue">-</strong>
         </div>
+        <div class="field">
+          <span>捕获统计</span>
+          <strong id="captureSummary">-</strong>
+        </div>
+        <div class="field">
+          <span>最近状态</span>
+          <strong id="captureLastStatus">-</strong>
+        </div>
         <label class="field selectField" for="modelSelect">
           <span>转写模型</span>
           <select id="modelSelect">
@@ -58,6 +66,17 @@
             <option value="tiny">tiny（最快，不推荐正式稿）</option>
           </select>
         </label>
+        <fieldset class="rangeChoices">
+          <legend>输出内容</legend>
+          <label class="check">
+            <input id="outputTranscript" name="outputMode" type="radio" value="transcript" checked>
+            <span>音频 + 逐字稿</span>
+          </label>
+          <label class="check">
+            <input id="outputAudioOnly" name="outputMode" type="radio" value="audio_only">
+            <span>只提取音频</span>
+          </label>
+        </fieldset>
         <fieldset class="rangeChoices">
           <legend>处理范围</legend>
           <label class="check">

@@ -25,8 +25,11 @@ class TranscriptionResult:
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 LOCAL_MODEL_ROOT = BASE_DIR / "models"
+GLOSSARY_ROOT = BASE_DIR / "glossary"
 SUPPORTED_MODELS = {"tiny", "base", "small", "medium", "large-v3"}
 CPU_THREAD_COUNT = 16
+MAX_INITIAL_PROMPT_HOTWORDS = 24
+MAX_HOTWORDS_CHARS = 160
 _NVIDIA_DLL_DIR_HANDLES: list[Any] = []
 
 _OPENCC_CONVERTER = None
@@ -185,6 +188,7 @@ def _transcribe_once(
         temperature=0.0,
         condition_on_previous_text=True,
         initial_prompt=_initial_prompt(language),
+        hotwords=_hotwords(language),
         vad_filter=True,
     )
 
@@ -410,8 +414,59 @@ def _ends_sentence(text: str) -> bool:
 
 def _initial_prompt(language: str) -> str | None:
     if (language or "").lower().startswith("zh"):
-        return "以下是普通话中文课程口播内容，请使用简体中文逐字准确转写，不要翻译，不要总结。"
+        hotwords = _bounded_hotwords(language, max_words=MAX_INITIAL_PROMPT_HOTWORDS, max_chars=70)
+        hotword_hint = "、".join(hotwords)
+        if hotword_hint:
+            hotword_hint = f"常见术语包括：{hotword_hint}。"
+        return (
+            "普通话中文课程口播。请逐字转写为简体中文，不翻译、不总结；"
+            f"保留 AI、Claude、Codex、GitHub、Agent 等英文术语。{hotword_hint}"
+        )
     return None
+
+
+def _hotwords(language: str) -> str | None:
+    words = _bounded_hotwords(language, max_chars=MAX_HOTWORDS_CHARS)
+    if not words:
+        return None
+    return " ".join(words)
+
+
+def _bounded_hotwords(language: str, max_words: int | None = None, max_chars: int = MAX_HOTWORDS_CHARS) -> list[str]:
+    selected: list[str] = []
+    total_chars = 0
+    for word in _load_hotwords(language):
+        separator = 1 if selected else 0
+        next_total = total_chars + separator + len(word)
+        if selected and next_total > max_chars:
+            break
+        if next_total > max_chars:
+            continue
+        selected.append(word)
+        total_chars = next_total
+        if max_words is not None and len(selected) >= max_words:
+            break
+    return selected
+
+
+def _load_hotwords(language: str) -> list[str]:
+    if not (language or "").lower().startswith("zh"):
+        return []
+    path = GLOSSARY_ROOT / "zh.txt"
+    if not path.exists():
+        return []
+
+    words: list[str] = []
+    seen: set[str] = set()
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        word = raw_line.strip()
+        if not word or word.startswith("#"):
+            continue
+        if word in seen:
+            continue
+        seen.add(word)
+        words.append(word)
+    return words
 
 
 def normalize_whisper_language(language: str) -> str | None:

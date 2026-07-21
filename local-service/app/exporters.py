@@ -4,17 +4,22 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .transcript_postprocess import build_cleaned_text, build_optimized_markdown
 from .utils import format_srt_timestamp
 
 
 def write_transcript_files(output_dir: Path, segments: list[dict[str, Any]]) -> dict[str, str]:
     raw_text = "".join(segment["text"] for segment in segments).strip()
     raw_path = output_dir / "transcript_raw.txt"
+    cleaned_path = output_dir / "transcript_cleaned.txt"
+    optimized_path = output_dir / "transcript_optimized.md"
     timestamp_path = output_dir / "transcript_timestamps.txt"
     srt_path = output_dir / "subtitles.srt"
     segments_path = output_dir / "segments.json"
 
     raw_path.write_text(raw_text + "\n", encoding="utf-8")
+    cleaned_path.write_text(build_cleaned_text(segments), encoding="utf-8")
+    optimized_path.write_text(build_optimized_markdown(segments), encoding="utf-8")
 
     timestamp_lines = []
     srt_blocks = []
@@ -33,6 +38,8 @@ def write_transcript_files(output_dir: Path, segments: list[dict[str, Any]]) -> 
 
     return {
         "transcript_raw": str(raw_path),
+        "transcript_cleaned": str(cleaned_path),
+        "transcript_optimized": str(optimized_path),
         "transcript_timestamps": str(timestamp_path),
         "subtitles": str(srt_path),
         "segments": str(segments_path),

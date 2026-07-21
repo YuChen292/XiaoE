@@ -1,0 +1,126 @@
+# 中文课程转写热词表
+# 一行一个词或短语；空行和 # 开头的注释会被忽略。
+# 这里优先收录当前“AI 心法分享”转写中容易错识别的专有名词、中英混合术语和高频课程词。
+
+前哨站
+双语之路
+小鹅通
+小红书
+浪钱
+开营
+直播
+答疑
+新同学
+高三
+志愿
+知识付费
+系统付费
+结果付费
+智能平权
+
+AI
+Agent
+Agents
+GPT
+GPT-5
+Claude
+Claude Code
+Codex
+Gemini
+Grok
+DeepSeek
+Doubao
+豆包
+OpenAI
+Anthropic
+Google
+GitHub
+YouTube
+B 站
+
+vibe coding
+Vibe Coding
+编程 Agent
+Computer Use
+Playwright
+OCR
+HTML
+CSS
+JavaScript
+TypeScript
+React
+Next.js
+UI
+UX
+UI/UX
+design system
+Design System
+frontend design
+Front-end
+前端
+后端
+组件
+组件库
+模板库
+动效库
+设计系统
+设计师
+甲方
+乙方
+工作流
+方法论
+提示词
+提示词工程
+复刻
+模板
+开源
+调研
+验收
+迭代
+接口
+上下文
+Token
+token
+模型
+热词
+
+个人网站
+独立站
+社交媒体
+信息可视化
+人生记录
+财务复盘
+健身记录
+跑步记录
+身体指标
+项目进度
+内容体系
+转化与增长
+导航
+路径
+Hero
+Banner
+Button
+Navigation
+Laboratory
+lab
+TOC
+Mono
+iOS
+代码块
+表格
+状态面板
+时间轴
+照片墙
+播放器
+分享卡
+专栏页
+微交互
+光效
+悬停
+动效曲线
+设计语言
+
+# 自动从转写稿提取的热词，请人工定期审阅。
+前端设计
+# 自动热词结束
